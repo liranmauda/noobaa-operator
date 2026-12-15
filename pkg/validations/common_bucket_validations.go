@@ -3,7 +3,9 @@ package validations
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"regexp"
+	"strings"
 
 	nbv1 "github.com/noobaa/noobaa-operator/v5/pkg/apis/noobaa/v1alpha1"
 	"github.com/noobaa/noobaa-operator/v5/pkg/nb"
@@ -45,13 +47,50 @@ func ValidateNSFSAccountConfig(NSFSConfig string, bucketclass string) error {
 		} else if configObj.DistinguishedName != "" && (*configObj.GID > -1 || *configObj.UID > -1) {
 			return fmt.Errorf(`NSFS account config cannot include both distinguished name and UID/GID`)
 		}
-		// Otherwise, validate the distinguished name
+		// Security: forbid root UID (0) and root GID (0) to prevent privilege escalation.
+		// A tenant requesting root identity could bypass POSIX access controls on the
+		// underlying filesystem exposed by the NamespaceStore.
+		if *configObj.UID == 0 || *configObj.GID == 0 {
+			return fmt.Errorf("NSFS account config must not use root UID or GID (0), " +
+				"root identity is reserved for the system administrator")
+		}
 	} else if configObj.DistinguishedName != "" {
+		// UID and GID were omitted, so this is the only identity check.
+		// Reject "root" here. The UID and GID branch above does not run for this input.
+		if configObj.DistinguishedName == "root" {
+			return fmt.Errorf("NSFS account config must not use distinguished name %q, "+
+				"root identity is reserved for the system administrator", configObj.DistinguishedName)
+		}
 		if !linuxUsernameRegex.MatchString(configObj.DistinguishedName) {
 			return fmt.Errorf("DistinguishedName must be a valid username by Linux standards")
 		}
 	}
 
+	return nil
+}
+
+// ValidateAdditionalConfigPath rejects additionalConfig path values that escape
+// the NamespaceStore or NSFS root.
+// An empty path is accepted and later defaults to the bucket name.
+// Relative inner directories and absolute mount points are both accepted.
+// ".." segments are rejected. A path that cleans to "/" is rejected.
+// path.Clean uses slash semantics, which matches a Linux NamespaceStore path.
+func ValidateAdditionalConfigPath(configPath string) error {
+	if configPath == "" {
+		return nil
+	}
+	// Reject ".." before cleaning. path.Clean rewrites an absolute path such as
+	// "/data/../etc" to "/etc", which would otherwise look like a normal absolute path.
+	for _, segment := range strings.Split(configPath, "/") {
+		if segment == ".." {
+			return fmt.Errorf("additionalConfig path %q must not contain '..' segments", configPath)
+		}
+	}
+	// "/" is the filesystem root. Reject it so an NSFS bucket cannot cover the whole mount.
+	// An existing ObjectBucket that already uses "/" fails Update until that path is changed.
+	if path.Clean(configPath) == "/" {
+		return fmt.Errorf("additionalConfig path %q must not be the filesystem root", configPath)
+	}
 	return nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	nbv1 "github.com/noobaa/noobaa-operator/v5/pkg/apis/noobaa/v1alpha1"
+	"github.com/noobaa/noobaa-operator/v5/pkg/options"
 	"github.com/noobaa/noobaa-operator/v5/pkg/util"
 	"github.com/noobaa/noobaa-operator/v5/pkg/validations"
 	"github.com/sirupsen/logrus"
@@ -66,14 +67,20 @@ func (bcv *ResourceValidator) ValidateCreateBC() {
 		bcv.SetValidationResult(false, err.Error())
 		return
 	}
+	// Same store decision the reconciler uses. One allowlist read covers both policies.
+	storeNS, err := validations.StoreNamespaceForBucketClass(bc, options.Namespace)
+	if err != nil {
+		bcv.SetValidationResult(false, err.Error())
+		return
+	}
 	if bc.Spec.VectorPolicy != nil {
-		if err := validations.ValidateVectorPolicy(bc.Spec.VectorPolicy, bc.Spec.PlacementPolicy, bc.Spec.NamespacePolicy, bc.Namespace); err != nil {
+		if err := validations.ValidateVectorPolicy(bc.Spec.VectorPolicy, bc.Spec.PlacementPolicy, bc.Spec.NamespacePolicy, storeNS); err != nil {
 			bcv.SetValidationResult(false, err.Error())
 			return
 		}
 	}
 	if bc.Spec.NamespacePolicy != nil {
-		if err := validations.ValidateNamespacePolicy(bc.Spec.NamespacePolicy, bc.Namespace); err != nil {
+		if err := validations.ValidateNamespacePolicy(bc.Spec.NamespacePolicy, storeNS); err != nil {
 			bcv.SetValidationResult(false, err.Error())
 			return
 		}

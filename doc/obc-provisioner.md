@@ -59,6 +59,8 @@ spec:
 
 Applications that require a bucket from a specific BucketClass can create an OBC with the default StorageClass, but override the BucketClass specifically for that claim using the `spec.additionalConfig.bucketclass` property. The BucketClass can exist either in the same namespace as that of OBC or it can exist in NooBaa system namespace. In case of a conflict, BucketClass that exists in the OBC namespace will take priority over the BucketClass in NooBaa system.
 
+A BucketClass outside the NooBaa system namespace cannot reference stores in its own namespace, because BackingStores and NamespaceStores are reconciled only in the system namespace. To permit specific stores, an administrator creates a ConfigMap named `noobaa-bucket-class-allowlist` in the system namespace. Each data key is `<namespace>_<bucketclass-name>`. A slash is not a valid ConfigMap key. The value is a comma-separated list of kind-qualified names, `backingstore/<name>` or `namespacestore/<name>`. A bare name does not authorize either kind, and `true` is not a wildcard. The class can reference only those stores. Editing the class later cannot add a store that is absent from the list, and it cannot use a same-named store of the other kind. The `noobaa-operator` label only selects which operator reconciles the class.
+
 Example:
 
 ```bash
@@ -120,7 +122,7 @@ OR
 distinguished_name - the distinguished name of the account that should be mimicked within the filesystem
 
 These optional additionalConfig keys can be provided by the user to further configure NSFS OBC properties:
-path - the filesystem path that should be 'mounted' as the bucket's root. Please make sure that the path was created with the appropriate ownership and permissions ahead of time.
+path - the filesystem path that should be 'mounted' as the bucket's root. Please make sure that the path was created with the appropriate ownership and permissions ahead of time. `/` is rejected. UID or GID `0`, and distinguished name `root`, are rejected. An existing ObjectBucket that already uses one of those values fails update until it is changed.
 
 Examples:
 

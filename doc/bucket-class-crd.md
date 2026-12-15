@@ -317,3 +317,5 @@ spec:
     - backingStores:
       - noobaa-test-backing-store
 ```
+
+The `noobaa-operator` label selects which operator reconciles the class. It does not by itself allow the class to reference BackingStores or NamespaceStores in the system namespace. Stores outside that namespace are not reconciled, so this class cannot be satisfied by stores in `app-namespace`. Add data key `<app-namespace>_bc` on ConfigMap `noobaa-bucket-class-allowlist` in `<TARGET-NOOBAA-SYSTEM-NAMESPACE>`, with the value set to the permitted stores, for example `backingstore/noobaa-test-backing-store`.

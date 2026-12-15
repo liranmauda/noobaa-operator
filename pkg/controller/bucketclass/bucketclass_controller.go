@@ -2,12 +2,15 @@ package bucketclass
 
 import (
 	"context"
+	"reflect"
 
 	nbv1 "github.com/noobaa/noobaa-operator/v5/pkg/apis/noobaa/v1alpha1"
 	"github.com/noobaa/noobaa-operator/v5/pkg/bucketclass"
 	"github.com/noobaa/noobaa-operator/v5/pkg/options"
 	"github.com/noobaa/noobaa-operator/v5/pkg/util"
+	"github.com/noobaa/noobaa-operator/v5/pkg/validations"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -86,7 +89,60 @@ func Add(mgr manager.Manager) error {
 		return err
 	}
 
+	// A Rejected BucketClass is not requeued by a spec change when the only change
+	// is the allowlist ConfigMap. Watch that ConfigMap and enqueue the classes it names.
+	// Update maps both the old and new object, so removing a key reconciles that class too.
+	allowlistHandler := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+		cm, ok := obj.(*corev1.ConfigMap)
+		if !ok || cm == nil {
+			return nil
+		}
+		classes := validations.AllowlistBucketClasses(cm.Data)
+		reqs := make([]reconcile.Request, 0, len(classes))
+		for _, nn := range classes {
+			reqs = append(reqs, reconcile.Request{NamespacedName: nn})
+		}
+		return reqs
+	})
+	err = c.Watch(source.Kind[client.Object](mgr.GetCache(), &corev1.ConfigMap{}, allowlistHandler,
+		allowlistConfigMapPredicate(options.Namespace), &logEventsPredicate))
+	if err != nil {
+		return err
+	}
+
 	return nil
+}
+
+// allowlistConfigMapPredicate admits only the operator-namespace allowlist ConfigMap,
+// and only when its data changes.
+func allowlistConfigMapPredicate(operatorNamespace string) predicate.Predicate {
+	match := func(obj client.Object) bool {
+		return obj != nil &&
+			obj.GetNamespace() == operatorNamespace &&
+			obj.GetName() == validations.BucketClassAllowlistConfigMap
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return match(e.Object)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return match(e.Object)
+		},
+		GenericFunc: func(e event.GenericEvent) bool {
+			return match(e.Object)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if !match(e.ObjectNew) {
+				return false
+			}
+			oldCM, okOld := e.ObjectOld.(*corev1.ConfigMap)
+			newCM, okNew := e.ObjectNew.(*corev1.ConfigMap)
+			if !okOld || !okNew {
+				return true
+			}
+			return !reflect.DeepEqual(oldCM.Data, newCM.Data)
+		},
+	}
 }
 
 func ignoreUnmatchedProvisioner(noobaaOperatorNamespace string) predicate.Predicate {

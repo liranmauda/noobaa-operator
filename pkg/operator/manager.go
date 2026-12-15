@@ -22,7 +22,9 @@ import (
 	"github.com/noobaa/noobaa-operator/v5/pkg/util"
 
 	"github.com/operator-framework/operator-lib/leader"
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
@@ -78,7 +80,18 @@ func RunOperator(cmd *cobra.Command, args []string) {
 	}
 
 	// cmgr => cluster scoped manager
+	// Cache ConfigMaps only in the operator namespace. The BucketClass controller
+	// watches the allowlist ConfigMap, and this manager is otherwise cluster-scoped.
 	cmgr, err := manager.New(config, manager.Options{
+		Cache: cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.ConfigMap{}: {
+					Namespaces: map[string]cache.Config{
+						options.Namespace: {},
+					},
+				},
+			},
+		},
 		MapperProvider: util.MapperProvider, // restmapper.NewDynamicRESTMapper,
 		Metrics: metricsServer.Options{
 			BindAddress: fmt.Sprintf("%s:%d", metricsHost, metricsPort+1),

@@ -48,6 +48,11 @@ func validateAdditionalConfig(objectName string, additionalConfig map[string]str
 		return err
 	}
 
+	// Security: sanitize the inner path to prevent directory traversal attacks.
+	if err := validations.ValidateAdditionalConfigPath(additionalConfig["path"]); err != nil {
+		return fmt.Errorf("OBC/OB %q: %v", objectName, err)
+	}
+
 	if bucketType := additionalConfig["bucketType"]; bucketType != "" && bucketType != "vector" {
 		return fmt.Errorf("OBC %q specifies unsupported bucketType %q (valid values: vector)",
 			objectName, bucketType)

@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -180,6 +181,12 @@ func (p *Provisioner) Grant(bucketOptions *obAPI.BucketOptions) (*nbv1.ObjectBuc
 		}
 	}
 
+	// Security: verify that the target bucket is not already bound to a different namespace's OBC.
+	// This prevents cross-tenant grant escalation via spec.objectBucketName / brownfield flows.
+	if err := verifyGrantOwnership(bucketOptions, r.OBC.Namespace); err != nil {
+		return nil, err
+	}
+
 	// create account and give permissions for bucket
 	err = r.CreateAccount()
 	if err != nil {
@@ -187,6 +194,47 @@ func (p *Provisioner) Grant(bucketOptions *obAPI.BucketOptions) (*nbv1.ObjectBuc
 	}
 
 	return r.OB, nil
+}
+
+// verifyGrantOwnership checks that no existing ObjectBucket for the requested
+// bucket name is already bound to a claimRef in a different namespace.
+// This prevents a tenant in namespace A from obtaining credentials for a bucket
+// that is already owned by a claim in namespace B.
+// The list is limited to this NooBaa's ObjectBuckets. A list failure denies the grant.
+func verifyGrantOwnership(bucketOptions *obAPI.BucketOptions, obcNamespace string) error {
+	bucketName := bucketOptions.BucketName
+	obList := &nbv1.ObjectBucketList{}
+	selector, err := labels.Parse("noobaa-domain=" + options.SubDomainNS())
+	if err != nil {
+		return fmt.Errorf("Grant: failed to parse ObjectBucket label selector: %w", err)
+	}
+	if !util.KubeList(obList, &client.ListOptions{LabelSelector: selector}) {
+		return fmt.Errorf("Grant: could not list ObjectBuckets to verify ownership of %q", bucketName)
+	}
+	return checkGrantOwnership(obList.Items, bucketName, obcNamespace)
+}
+
+// checkGrantOwnership denies a grant when an ObjectBucket for bucketName is
+// already claimed by a different namespace.
+// ObjectBuckets with no connection are skipped. Released buckets and buckets
+// from other provisioners can omit spec.endpoint, and reading that field
+// through a nil Connection panics.
+func checkGrantOwnership(obs []nbv1.ObjectBucket, bucketName, obcNamespace string) error {
+	for i := range obs {
+		ob := &obs[i]
+		if ob.Spec.Connection == nil || ob.Spec.Endpoint == nil || ob.Spec.Endpoint.BucketName != bucketName {
+			continue
+		}
+		if ob.Spec.ClaimRef != nil && ob.Spec.ClaimRef.Namespace != "" &&
+			ob.Spec.ClaimRef.Namespace != obcNamespace {
+			return fmt.Errorf(
+				"Grant: bucket %q is already bound to namespace %q. "+
+					"cross-namespace grant not permitted from namespace %q",
+				bucketName, ob.Spec.ClaimRef.Namespace, obcNamespace,
+			)
+		}
+	}
+	return nil
 }
 
 // Delete implements lib-bucket-provisioner callback to delete a bucket
@@ -986,6 +1034,9 @@ func getBucketClass(
 
 // getBucketClassByName looks up a BucketClass by name in the OBC namespace first,
 // then in the provisioner (NooBaa system) namespace.
+// On a name conflict the OBC namespace wins, which is the documented order.
+// Store references for a class outside the operator namespace are authorized
+// separately, by the allowlist ConfigMap, when the class is reconciled.
 //
 // If bucketClassName is empty, returns exists=false.
 // If found in obcNamespace, returns that BucketClass with exists=true.
@@ -1009,7 +1060,7 @@ func getBucketClassByName(
 
 	bucketClass.SetName(bucketClassName)
 
-	// Find the bucketclass in the same namespace as the OBC
+	// Find the bucketclass in the same namespace as the OBC.
 	if obcNamespace != "" {
 		bucketClass.SetNamespace(obcNamespace)
 		if checkExists(bucketClass) {
@@ -1017,7 +1068,7 @@ func getBucketClassByName(
 		}
 	}
 
-	// Find the bucketclass in the provisioner namespace
+	// Find the bucketclass in the provisioner namespace.
 	bucketClass.SetNamespace(provisionerNS)
 	if checkExists(bucketClass) {
 		return bucketClass, true

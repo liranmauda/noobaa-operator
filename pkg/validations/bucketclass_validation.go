@@ -2,18 +2,211 @@ package validations
 
 import (
 	"fmt"
+	"strings"
 
 	nbv1 "github.com/noobaa/noobaa-operator/v5/pkg/apis/noobaa/v1alpha1"
+	"github.com/noobaa/noobaa-operator/v5/pkg/options"
 	"github.com/noobaa/noobaa-operator/v5/pkg/util"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
+
+// BucketClassAllowlistConfigMap is the ConfigMap, in the operator namespace,
+// that lists which stores a BucketClass outside that namespace may reference.
+// Data keys are "<namespace>_<name>". A slash is not a valid ConfigMap key.
+// The value is a comma-separated list of "backingstore/<name>" and "namespacestore/<name>" entries.
+const BucketClassAllowlistConfigMap = "noobaa-bucket-class-allowlist"
+
+const (
+	allowlistKindBackingStore   = "backingstore"
+	allowlistKindNamespaceStore = "namespacestore"
+)
+
+// allowlistStore is one BackingStore or NamespaceStore named by a BucketClass.
+type allowlistStore struct {
+	Kind string
+	Name string
+}
+
+// AllowlistBucketClasses returns the BucketClasses named by allowlist data keys.
+// A key must be "<namespace>_<name>". Other keys are ignored.
+func AllowlistBucketClasses(data map[string]string) []types.NamespacedName {
+	if len(data) == 0 {
+		return nil
+	}
+	names := make([]types.NamespacedName, 0, len(data))
+	for key := range data {
+		ns, name, ok := splitAllowlistKey(key)
+		if !ok {
+			continue
+		}
+		names = append(names, types.NamespacedName{Namespace: ns, Name: name})
+	}
+	return names
+}
+
+// ParseAllowlistStores parses a comma-separated list of kind-qualified store names.
+// Each entry is "backingstore/<name>" or "namespacestore/<name>".
+// Empty entries and entries without a known kind are skipped.
+// A bare name does not authorize either kind, and "true" is not a wildcard.
+func ParseAllowlistStores(value string) map[string]struct{} {
+	stores := map[string]struct{}{}
+	for _, part := range strings.Split(value, ",") {
+		kind, name, ok := splitAllowlistStore(strings.TrimSpace(part))
+		if !ok {
+			continue
+		}
+		stores[allowlistStoreID(kind, name)] = struct{}{}
+	}
+	return stores
+}
+
+// allowlistStoreID is the map key for one kind-qualified store.
+func allowlistStoreID(kind, name string) string {
+	return kind + "/" + name
+}
+
+// splitAllowlistStore reads "backingstore/<name>" or "namespacestore/<name>".
+func splitAllowlistStore(entry string) (string, string, bool) {
+	kind, name, ok := strings.Cut(entry, "/")
+	if !ok || name == "" || strings.Contains(name, "/") {
+		return "", "", false
+	}
+	switch kind {
+	case allowlistKindBackingStore, allowlistKindNamespaceStore:
+		return kind, name, true
+	default:
+		return "", "", false
+	}
+}
+
+// BucketClassAllowedStores reads the stores an administrator has permitted for
+// one BucketClass. The bool is false when the class has no allowlist entry.
+// Labels on the BucketClass are ignored, because the tenant who creates the class can set them.
+func BucketClassAllowedStores(operatorNamespace, bcNamespace, bcName string) (map[string]struct{}, bool) {
+	if operatorNamespace == "" || bcNamespace == "" || bcName == "" {
+		return nil, false
+	}
+	cm := &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      BucketClassAllowlistConfigMap,
+			Namespace: operatorNamespace,
+		},
+	}
+	if !util.KubeCheckQuiet(cm) || cm.Data == nil {
+		return nil, false
+	}
+	value, ok := cm.Data[allowlistDataKey(bcNamespace, bcName)]
+	if !ok {
+		return nil, false
+	}
+	return ParseAllowlistStores(value), true
+}
+
+// StoreNamespaceForBucketClass returns the namespace in which bc's stores are resolved.
+// A class in the operator namespace uses that namespace.
+// A class anywhere else may use it only for store names listed in the allowlist ConfigMap.
+// There is no fallback to the class's own namespace. Store controllers do not reconcile there.
+func StoreNamespaceForBucketClass(bc *nbv1.BucketClass, operatorNamespace string) (string, error) {
+	if bc == nil {
+		return operatorNamespace, nil
+	}
+	if bc.Namespace == "" || operatorNamespace == "" || bc.Namespace == operatorNamespace {
+		return bc.Namespace, nil
+	}
+	allowed, ok := BucketClassAllowedStores(operatorNamespace, bc.Namespace, bc.Name)
+	if !ok {
+		return "", util.NewPersistentError("BucketClassNotAllowlisted", fmt.Sprintf(
+			"BucketClass %q in namespace %q is not listed in ConfigMap %q in namespace %q. "+
+				"An administrator must set data key %q to a comma-separated list of permitted stores, "+
+				"each written as backingstore/<name> or namespacestore/<name>",
+			bc.Name, bc.Namespace, BucketClassAllowlistConfigMap, operatorNamespace,
+			allowlistDataKey(bc.Namespace, bc.Name),
+		))
+	}
+	if err := validateReferencedStoresAllowlisted(bc, allowed, operatorNamespace); err != nil {
+		return "", err
+	}
+	return operatorNamespace, nil
+}
+
+// allowlistDataKey joins a namespace and a BucketClass name.
+// Neither may contain an underscore, so the join is unambiguous, and the result is a legal ConfigMap key.
+func allowlistDataKey(namespace, name string) string {
+	return namespace + "_" + name
+}
+
+// splitAllowlistKey splits "<namespace>_<name>" into namespace and BucketClass name.
+func splitAllowlistKey(key string) (string, string, bool) {
+	ns, name, ok := strings.Cut(key, "_")
+	if !ok || ns == "" || name == "" || strings.Contains(name, "_") {
+		return "", "", false
+	}
+	return ns, name, true
+}
+
+// validateReferencedStoresAllowlisted rejects a referenced store whose kind and name are not both allowlisted.
+func validateReferencedStoresAllowlisted(bc *nbv1.BucketClass, allowed map[string]struct{}, operatorNamespace string) error {
+	for _, store := range referencedStores(bc) {
+		if _, ok := allowed[allowlistStoreID(store.Kind, store.Name)]; ok {
+			continue
+		}
+		return util.NewPersistentError("BucketClassStoreNotAllowlisted", fmt.Sprintf(
+			"BucketClass %q in namespace %q references %s %q, which is not permitted by ConfigMap %q in namespace %q",
+			bc.Name, bc.Namespace, store.Kind, store.Name, BucketClassAllowlistConfigMap, operatorNamespace,
+		))
+	}
+	return nil
+}
+
+// referencedStores returns the BackingStores and NamespaceStores a BucketClass asks to use, with their kind.
+func referencedStores(bc *nbv1.BucketClass) []allowlistStore {
+	if bc == nil {
+		return nil
+	}
+	var stores []allowlistStore
+	if bc.Spec.PlacementPolicy != nil {
+		for i := range bc.Spec.PlacementPolicy.Tiers {
+			for _, name := range bc.Spec.PlacementPolicy.Tiers[i].BackingStores {
+				stores = append(stores, allowlistStore{Kind: allowlistKindBackingStore, Name: name})
+			}
+		}
+	}
+	if bc.Spec.NamespacePolicy != nil {
+		for _, name := range GetBucketclassNamespaceStoreArray(bc.Spec.NamespacePolicy) {
+			stores = append(stores, allowlistStore{Kind: allowlistKindNamespaceStore, Name: name})
+		}
+	}
+	if bc.Spec.VectorPolicy != nil && bc.Spec.VectorPolicy.Resource != "" {
+		stores = append(stores, allowlistStore{Kind: allowlistKindNamespaceStore, Name: bc.Spec.VectorPolicy.Resource})
+	}
+	if bc.Spec.ArchivePolicy != nil && bc.Spec.ArchivePolicy.DeepArchiveResource != "" {
+		stores = append(stores, allowlistStore{Kind: allowlistKindNamespaceStore, Name: bc.Spec.ArchivePolicy.DeepArchiveResource})
+	}
+	return stores
+}
 
 // ValidateBucketClass bucket class
 func ValidateBucketClass(bc *nbv1.BucketClass) error {
 	if bc == nil {
 		return nil
 	}
-	if err := ValidateVectorPolicy(bc.Spec.VectorPolicy, bc.Spec.PlacementPolicy, bc.Spec.NamespacePolicy, bc.Namespace); err != nil {
+	storeNS, err := StoreNamespaceForBucketClass(bc, options.Namespace)
+	if err != nil {
+		return err
+	}
+	return ValidateBucketClassWithStoreNamespace(bc, storeNS)
+}
+
+// ValidateBucketClassWithStoreNamespace runs BucketClass validation using storeNS
+// for store lookups. The caller resolves storeNS once.
+func ValidateBucketClassWithStoreNamespace(bc *nbv1.BucketClass, storeNS string) error {
+	if bc == nil {
+		return nil
+	}
+	if err := ValidateVectorPolicy(bc.Spec.VectorPolicy, bc.Spec.PlacementPolicy, bc.Spec.NamespacePolicy, storeNS); err != nil {
 		return err
 	}
 	if bc.Spec.NamespacePolicy != nil {

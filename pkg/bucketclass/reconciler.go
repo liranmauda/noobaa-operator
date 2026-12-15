@@ -200,8 +200,16 @@ func (r *Reconciler) ReconcilePhaseVerifying() error {
 		"noobaa operator started phase 1/2 - \"Verifying\"",
 	)
 
-	err := validations.ValidateBucketClass(r.BucketClass)
+	// Resolve the store namespace once. A cross-namespace class is allowlisted per
+	// store name, or it is rejected. Do not look those stores up in the class namespace.
+	storeNamespace, err := validations.StoreNamespaceForBucketClass(r.BucketClass, r.NooBaa.Namespace)
 	if err != nil {
+		return err
+	}
+	if err := validations.ValidateBucketClassWithStoreNamespace(r.BucketClass, storeNamespace); err != nil {
+		if util.IsPersistentError(err) {
+			return err
+		}
 		return util.NewPersistentError("ValidationError", err.Error())
 	}
 
@@ -209,18 +217,19 @@ func (r *Reconciler) ReconcilePhaseVerifying() error {
 		return util.NewPersistentError("MissingSystem",
 			fmt.Sprintf("NooBaa system %q not found or deleted", r.NooBaa.Name))
 	}
+
 	if r.BucketClass.Spec.PlacementPolicy != nil {
-		if err := validations.ValidatePlacementPolicy(r.BucketClass.Spec.PlacementPolicy, r.NooBaa.Namespace); err != nil {
+		if err := validations.ValidatePlacementPolicy(r.BucketClass.Spec.PlacementPolicy, storeNamespace); err != nil {
 			return err
 		}
 	}
 	if r.BucketClass.Spec.NamespacePolicy != nil {
-		if err := validations.ValidateNamespacePolicy(r.BucketClass.Spec.NamespacePolicy, r.NooBaa.Namespace); err != nil {
+		if err := validations.ValidateNamespacePolicy(r.BucketClass.Spec.NamespacePolicy, storeNamespace); err != nil {
 			return err
 		}
 	}
 	if r.BucketClass.Spec.VectorPolicy != nil {
-		if err := validations.ValidateVectorPolicy(r.BucketClass.Spec.VectorPolicy, r.BucketClass.Spec.PlacementPolicy, r.BucketClass.Spec.NamespacePolicy, r.NooBaa.Namespace); err != nil {
+		if err := validations.ValidateVectorPolicy(r.BucketClass.Spec.VectorPolicy, r.BucketClass.Spec.PlacementPolicy, r.BucketClass.Spec.NamespacePolicy, storeNamespace); err != nil {
 			return err
 		}
 	}

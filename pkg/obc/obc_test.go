@@ -6,43 +6,14 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 var _ = Describe("OBC referenced BucketClass", func() {
-	Context("When a bucketclass exists in the same namespace that of OBC", func() {
-		It("should return the BucketClass wth namespace to be the same as that of OBC", func() {
-			obcNS := "obc-ns"
-			systemNS := "test"
-
-			obc := &nbv1.ObjectBucketClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace: obcNS,
-				},
-				Spec: nbv1.ObjectBucketClaimSpec{
-					AdditionalConfig: map[string]string{
-						"bucketclass": "bc1",
-					},
-				},
-			}
-
-			ns, ok := getBucketClass(
-				obc,
-				nil,
-				systemNS,
-				func(o client.Object) bool {
-					return o.GetNamespace() == obcNS
-				},
-			)
-
-			Expect(ok).To(BeTrue())
-			Expect(ns.GetNamespace()).To(Equal(obcNS))
-		})
-	})
-
-	Context("When a bucketclass exists in the system namespace", func() {
-		It("should return the BucketClass's namespace to be the same as that of system", func() {
+	Context("When a bucketclass exists in the system namespace (provisioner namespace)", func() {
+		It("should return the BucketClass with namespace equal to that of the system", func() {
 			obcNS := "obc-ns"
 			systemNS := "test"
 
@@ -71,8 +42,8 @@ var _ = Describe("OBC referenced BucketClass", func() {
 		})
 	})
 
-	Context("When a bucketclass exists in the system namespace as well as OBC namespace", func() {
-		It("should return the BucketClass's namespace to be the same as that of OBC", func() {
+	Context("When a bucketclass exists in both system namespace and OBC namespace", func() {
+		It("should return the OBC-namespace BucketClass", func() {
 			obcNS := "obc-ns"
 			systemNS := "test"
 
@@ -93,6 +64,36 @@ var _ = Describe("OBC referenced BucketClass", func() {
 				systemNS,
 				func(o client.Object) bool {
 					return o.GetNamespace() == systemNS || o.GetNamespace() == obcNS
+				},
+			)
+
+			Expect(ok).To(BeTrue())
+			Expect(bc.GetNamespace()).To(Equal(obcNS))
+		})
+	})
+
+	Context("When a bucketclass exists only in the OBC namespace", func() {
+		It("should return that BucketClass", func() {
+			obcNS := "obc-ns"
+			systemNS := "test"
+
+			obc := &nbv1.ObjectBucketClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: obcNS,
+				},
+				Spec: nbv1.ObjectBucketClaimSpec{
+					AdditionalConfig: map[string]string{
+						"bucketclass": "bc1",
+					},
+				},
+			}
+
+			bc, ok := getBucketClass(
+				obc,
+				nil,
+				systemNS,
+				func(o client.Object) bool {
+					return o.GetNamespace() == obcNS
 				},
 			)
 
@@ -163,8 +164,20 @@ var _ = Describe("OBC referenced BucketClass", func() {
 })
 
 var _ = Describe("getBucketClassByName", func() {
-	Context("When a bucketclass exists in the same namespace that of OBC", func() {
-		It("should return the BucketClass with namespace to be the same as that of OBC", func() {
+	// helper: returns a checkExists func that accepts objects in any of the listed namespaces.
+	nsCheck := func(allowedNS ...string) func(client.Object) bool {
+		return func(o client.Object) bool {
+			for _, ns := range allowedNS {
+				if o.GetNamespace() == ns {
+					return true
+				}
+			}
+			return false
+		}
+	}
+
+	Context("OBC namespace takes priority on a name conflict", func() {
+		It("returns the OBC-namespace BucketClass even when the provisioner namespace also has one", func() {
 			obcNS := "obc-ns"
 			systemNS := "test"
 
@@ -172,9 +185,8 @@ var _ = Describe("getBucketClassByName", func() {
 				"bc1",
 				obcNS,
 				systemNS,
-				func(o client.Object) bool {
-					return o.GetNamespace() == obcNS
-				},
+				// both namespaces have the BucketClass
+				nsCheck(obcNS, systemNS),
 			)
 
 			Expect(ok).To(BeTrue())
@@ -182,8 +194,8 @@ var _ = Describe("getBucketClassByName", func() {
 		})
 	})
 
-	Context("When a bucketclass exists in the system namespace", func() {
-		It("should return the BucketClass's namespace to be the same as that of system", func() {
+	Context("When a bucketclass exists only in the system namespace", func() {
+		It("should return the BucketClass with namespace equal to the system namespace", func() {
 			obcNS := "obc-ns"
 			systemNS := "test"
 
@@ -191,9 +203,7 @@ var _ = Describe("getBucketClassByName", func() {
 				"bc1",
 				obcNS,
 				systemNS,
-				func(o client.Object) bool {
-					return o.GetNamespace() == systemNS
-				},
+				nsCheck(systemNS),
 			)
 
 			Expect(ok).To(BeTrue())
@@ -201,8 +211,8 @@ var _ = Describe("getBucketClassByName", func() {
 		})
 	})
 
-	Context("When a bucketclass exists in the system namespace as well as OBC namespace", func() {
-		It("should return the BucketClass's namespace to be the same as that of OBC", func() {
+	Context("When a BucketClass exists only in the OBC namespace", func() {
+		It("returns that BucketClass, including a spec filled by the lookup", func() {
 			obcNS := "obc-ns"
 			systemNS := "test"
 
@@ -211,17 +221,38 @@ var _ = Describe("getBucketClassByName", func() {
 				obcNS,
 				systemNS,
 				func(o client.Object) bool {
-					return o.GetNamespace() == systemNS || o.GetNamespace() == obcNS
+					if o.GetNamespace() != obcNS {
+						return false
+					}
+					o.(*nbv1.BucketClass).Spec.PlacementPolicy = &nbv1.PlacementPolicy{}
+					return true
 				},
 			)
 
 			Expect(ok).To(BeTrue())
 			Expect(bc.GetNamespace()).To(Equal(obcNS))
+			Expect(bc.Spec.PlacementPolicy).NotTo(BeNil())
 		})
 	})
 
-	Context("When a bucketclass does not exists in system namespace or OBC namespace", func() {
-		It("should return the BucketClass's namespace to be the same as that of system namespace with \"ok\" set to false", func() {
+	Context("When obcNamespace equals provisionerNS (same namespace)", func() {
+		It("should find the BucketClass in that namespace", func() {
+			sameNS := "noobaa"
+
+			bc, ok := getBucketClassByName(
+				"bc1",
+				sameNS,
+				sameNS,
+				nsCheck(sameNS),
+			)
+
+			Expect(ok).To(BeTrue())
+			Expect(bc.GetNamespace()).To(Equal(sameNS))
+		})
+	})
+
+	Context("When a bucketclass does not exist in either namespace", func() {
+		It("should return the provisioner namespace as sentinel with exists=false", func() {
 			obcNS := "obc-ns"
 			systemNS := "test"
 
@@ -229,9 +260,7 @@ var _ = Describe("getBucketClassByName", func() {
 				"bc1",
 				obcNS,
 				systemNS,
-				func(o client.Object) bool {
-					return false
-				},
+				func(o client.Object) bool { return false },
 			)
 
 			Expect(ok).To(BeFalse())
@@ -240,7 +269,7 @@ var _ = Describe("getBucketClassByName", func() {
 	})
 
 	Context("When a bucketclass name is empty", func() {
-		It("should return empty string for namespace and \"exists\" set to false", func() {
+		It("should return empty string for namespace and exists=false", func() {
 			obcNS := "obc-ns"
 			systemNS := "test"
 
@@ -248,9 +277,7 @@ var _ = Describe("getBucketClassByName", func() {
 				"",
 				obcNS,
 				systemNS,
-				func(o client.Object) bool {
-					return false
-				},
+				func(o client.Object) bool { return false },
 			)
 
 			Expect(ok).To(BeFalse())
@@ -258,6 +285,80 @@ var _ = Describe("getBucketClassByName", func() {
 		})
 	})
 })
+
+var _ = Describe("checkGrantOwnership", func() {
+	It("allows grant when no existing ObjectBuckets reference the same bucket name", func() {
+		err := checkGrantOwnership(nil, "my-bucket", "tenant-a")
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("allows grant when existing OB claimRef is in the same namespace as the OBC", func() {
+		ob := buildOB("my-bucket", "tenant-a", "some-obc")
+		err := checkGrantOwnership([]nbv1.ObjectBucket{*ob}, "my-bucket", "tenant-a")
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("denies grant when existing OB claimRef is in a different namespace", func() {
+		ob := buildOB("my-bucket", "tenant-a", "original-obc")
+		err := checkGrantOwnership([]nbv1.ObjectBucket{*ob}, "my-bucket", "tenant-b")
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("cross-namespace grant not permitted"))
+	})
+
+	It("ignores OBs for different bucket names", func() {
+		ob := buildOB("other-bucket", "tenant-a", "some-obc")
+		err := checkGrantOwnership([]nbv1.ObjectBucket{*ob}, "my-bucket", "tenant-b")
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("ignores OBs with no claimRef (unbound)", func() {
+		ob := &nbv1.ObjectBucket{
+			Spec: nbv1.ObjectBucketSpec{
+				Connection: &nbv1.ObjectBucketConnection{
+					Endpoint: &nbv1.ObjectBucketEndpoint{BucketName: "my-bucket"},
+				},
+			},
+		}
+		err := checkGrantOwnership([]nbv1.ObjectBucket{*ob}, "my-bucket", "tenant-b")
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("ignores ObjectBuckets whose connection is nil", func() {
+		ob := &nbv1.ObjectBucket{
+			Spec: nbv1.ObjectBucketSpec{
+				ClaimRef: &corev1.ObjectReference{Namespace: "tenant-a", Name: "other"},
+			},
+		}
+		err := checkGrantOwnership([]nbv1.ObjectBucket{*ob}, "my-bucket", "tenant-b")
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("ignores ObjectBuckets whose endpoint is nil", func() {
+		ob := &nbv1.ObjectBucket{
+			Spec: nbv1.ObjectBucketSpec{
+				ClaimRef:   &corev1.ObjectReference{Namespace: "tenant-a", Name: "other"},
+				Connection: &nbv1.ObjectBucketConnection{},
+			},
+		}
+		err := checkGrantOwnership([]nbv1.ObjectBucket{*ob}, "my-bucket", "tenant-b")
+		Expect(err).NotTo(HaveOccurred())
+	})
+})
+
+// buildOB constructs an ObjectBucket with the given bucket name, claimRef namespace and name.
+func buildOB(bucketName, claimNS, claimName string) *nbv1.ObjectBucket {
+	return &nbv1.ObjectBucket{
+		Spec: nbv1.ObjectBucketSpec{
+			ClaimRef: &corev1.ObjectReference{
+				Namespace: claimNS,
+				Name:      claimName,
+			},
+			Connection: &nbv1.ObjectBucketConnection{
+				Endpoint: &nbv1.ObjectBucketEndpoint{BucketName: bucketName},
+			},
+		},
+	}
+}
 
 var _ = Describe("getExternalDNSDetails", func() {
 	noobaaWithExternalDNS := func(s3URLs, vectorsURLs []string) *nbv1.NooBaa {
